@@ -137,15 +137,19 @@ export class PCMStreamPlayer {
     }
 
     const now = ctx.currentTime;
-    if (this.nextStartTime < now) {
-      this.nextStartTime = now;
+    if (this.nextStartTime < now + 0.01) {
+      // 90ms initial lookahead buffer prevents sub-chunk underrun / choppiness over network SSE
+      this.nextStartTime = now + 0.09;
     }
 
+    const wasEmpty = this.activeSources.size === 0;
     source.start(this.nextStartTime);
     this.nextStartTime += audioBuffer.duration;
 
     this.activeSources.add(source);
-    this.onStateChange?.(true);
+    if (wasEmpty) {
+      this.onStateChange?.(true);
+    }
 
     source.onended = () => {
       this.activeSources.delete(source);

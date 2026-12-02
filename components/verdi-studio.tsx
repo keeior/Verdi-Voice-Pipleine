@@ -66,11 +66,8 @@ export default function VerdiStudio() {
   const inCallRef = useRef<boolean>(false);
   const isMicMutedRef = useRef<boolean>(false);
   const isSpeakerMutedRef = useRef<boolean>(false);
-  // True whenever Verdi is thinking, streaming SSE, or playing any audio
   const isAgentTurnRef = useRef<boolean>(false);
-  // True only after the server SSE stream has emitted 'done'
   const isSSECompleteRef = useRef<boolean>(false);
-  // Timestamp until which any residual mic events are ignored (room echo cooldown)
   const ignoreMicUntilRef = useRef<number>(0);
   const resumeCooldownTimerRef = useRef<number | null>(null);
 
@@ -79,6 +76,7 @@ export default function VerdiStudio() {
   const pendingTranscriptRef = useRef<string>('');
   const pcmPlayerRef = useRef<PCMStreamPlayer | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const stateTokenRef = useRef<string>('');
 
   useEffect(() => {
     inCallRef.current = inCall;
@@ -124,7 +122,6 @@ export default function VerdiStudio() {
 
     pendingTranscriptRef.current = '';
     setUserLiveTranscript('');
-    // Set a 450ms acoustic guard window so the tail of speaker sound isn't transcribed
     ignoreMicUntilRef.current = Date.now() + 450;
 
     const rec = recognitionRef.current;
@@ -134,7 +131,6 @@ export default function VerdiStudio() {
       rec.start();
       setCallPhase('listening');
     } catch {
-      // Recognition may already be active
       setCallPhase('listening');
     }
   }, [recognitionLang]);
@@ -148,7 +144,6 @@ export default function VerdiStudio() {
       window.clearTimeout(resumeCooldownTimerRef.current);
     }
 
-    // Wait 650ms after the last speaker audio frame finishes so room acoustics settle
     resumeCooldownTimerRef.current = window.setTimeout(() => {
       if (pcmPlayerRef.current?.isCurrentlyPlaying()) return;
       isAgentTurnRef.current = false;
@@ -171,7 +166,6 @@ export default function VerdiStudio() {
       const cleaned = spokenText.trim();
       if (!cleaned) return;
 
-      // Lock turn to Agent and hard-abort mic recognition immediately
       isAgentTurnRef.current = true;
       isSSECompleteRef.current = false;
       hardMuteMicForAgent();
@@ -196,6 +190,7 @@ export default function VerdiStudio() {
           body: JSON.stringify({
             text: cleaned,
             voice: selectedVoice,
+            state: stateTokenRef.current || undefined,
           }),
           signal: controller.signal,
         });
@@ -209,7 +204,9 @@ export default function VerdiStudio() {
           response,
           (event) => {
             const type = String(event.type || '');
-            if (type === 'agent_text') {
+            if (type === 'state' && typeof event.state === 'string') {
+              stateTokenRef.current = event.state;
+            } else if (type === 'agent_text') {
               const sentence = String(event.text || '').trim();
               if (sentence) {
                 setAgentLiveReply((prev) => (prev ? `${prev} ${sentence}` : sentence));
@@ -218,10 +215,11 @@ export default function VerdiStudio() {
               const b64 = String(event.data || '');
               const sr = Number(event.sample_rate || 24000);
               if (b64) {
-                receivedAnyAudio = true;
-                // Ensure mic stays aborted while audio is playing
-                hardMuteMicForAgent();
-                setCallPhase('speaking');
+                if (!receivedAnyAudio) {
+                  receivedAnyAudio = true;
+                  hardMuteMicForAgent();
+                  setCallPhase('speaking');
+                }
                 if (!isSpeakerMutedRef.current) {
                   pcmPlayerRef.current?.enqueueBase64PCM(b64, sr);
                 }
@@ -237,11 +235,9 @@ export default function VerdiStudio() {
 
         isSSECompleteRef.current = true;
 
-        // If speaker is muted or no audio chunks were generated, check completion immediately
         if (!receivedAnyAudio || isSpeakerMutedRef.current) {
           checkIfAgentFinishedAllSpeech();
         } else {
-          // Otherwise check if playback already drained or wait for PCMStreamPlayer callback
           checkIfAgentFinishedAllSpeech();
         }
       } catch (err: unknown) {
@@ -261,10 +257,8 @@ export default function VerdiStudio() {
     const player = new PCMStreamPlayer((playing) => {
       if (playing) {
         isAgentTurnRef.current = true;
-        hardMuteMicForAgent();
         setCallPhase('speaking');
       } else {
-        // Audio buffer queue just emptied -> only resume mic if SSE stream is ALSO complete
         checkIfAgentFinishedAllSpeech();
       }
     });
@@ -272,7 +266,7 @@ export default function VerdiStudio() {
     return () => {
       player.stop();
     };
-  }, [hardMuteMicForAgent, checkIfAgentFinishedAllSpeech]);
+  }, [checkIfAgentFinishedAllSpeech]);
 
   // Sync default voices on mount via our Next.js API route
   useEffect(() => {
@@ -305,8 +299,6 @@ export default function VerdiStudio() {
     recognition.lang = recognitionLang;
 
     recognition.onresult = (event: SpeechRecognitionEvent) => {
-      // STRICT ANTI-ECHO GATE: Ignore any speech recognition results while Verdi is thinking/speaking
-      // or during the 450ms post-speech room echo decay window.
       if (
         isAgentTurnRef.current ||
         isMicMutedRef.current ||
@@ -351,7 +343,6 @@ export default function VerdiStudio() {
         window.clearTimeout(silenceDebounceRef.current);
       }
 
-      // When Web Speech marks a result final, dispatch after 150ms; for interim speech, wait 450ms
       if (combinedDisplay.length > 1) {
         const waitMs = finalChunk.trim().length > 0 ? 150 : 450;
         silenceDebounceRef.current = window.setTimeout(() => {
@@ -388,7 +379,6 @@ export default function VerdiStudio() {
     };
 
     recognition.onend = () => {
-      // ONLY restart recognition if it is strictly the user's turn (never while Verdi is speaking)
       if (
         inCallRef.current &&
         !isMicMutedRef.current &&
@@ -501,7 +491,6 @@ export default function VerdiStudio() {
     setErrorMessage(null);
   };
 
-  // Manual interrupt: user taps the center orb while Verdi is speaking to cut in
   const handleInterruptAgent = () => {
     abortControllerRef.current?.abort();
     pcmPlayerRef.current?.stop();
