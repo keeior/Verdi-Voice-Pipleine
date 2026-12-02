@@ -1,0 +1,795 @@
+%%writefile ai_system.py
+# unified_voice_pipeline.py — Shona STT + TTS + Translation + Groq Voice Agent, one Modal container
+#
+# CHANGES IN THIS VERSION:
+#   1. /v1/translate/speak-stream now streams raw PCM instead of MP3 (drops the
+#      ffmpeg subprocess cost we measured at 164-580ms/sentence in your logs).
+#      Client must decode raw PCM (see note below the endpoint).
+#   2. NEW /v1/agent/respond-stream — Groq LLM voice agent, no translation step.
+#      Accepts EITHER multipart audio (STT'd internally) OR JSON text.
+#      Streams Groq tokens, detects sentence boundaries incrementally, and
+#      kicks off TTS on each sentence the moment it's complete — so TTS runs
+#      concurrently with Groq still generating later sentences.
+
+import modal
+import io
+import os
+import re
+import time
+import uuid
+import struct
+import base64
+import numpy as np
+from fastapi import FastAPI, UploadFile, File, Form, Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+app = modal.App("shona-unified-voice-pipeline")
+
+image = (
+    modal.Image.from_registry("nvidia/cuda:12.1.1-runtime-ubuntu22.04", add_python="3.11")
+    .apt_install("ffmpeg", "git")
+    .pip_install(
+        "torch",
+        "torchaudio",
+        "transformers>=4.40",
+        "huggingface_hub",
+        "fastapi[standard]",
+        "python-multipart",
+        "numpy",
+        "soundfile",
+        "scipy",
+        "hydra-core",
+        "omegaconf",
+        "requests",
+        "pydub",
+        "f5-tts @ git+https://github.com/SWivid/F5-TTS.git",
+        "ctranslate2",
+        "fasttext-wheel",
+        "sentencepiece",
+        "syntok",
+        "groq",
+    )
+)
+
+web_app = FastAPI()
+
+# CORS: without this, your Next.js frontend's browser requests to this
+# Modal endpoint are silently blocked — cross-origin requests need explicit
+# permission from the server. Tighten allow_origins to your actual deployed
+# domain(s) once you know them (e.g. ["https://your-app.vercel.app"]) —
+# "*" is fine for local dev/testing, not for production.
+from fastapi.middleware.cors import CORSMiddleware
+web_app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def log_timing(request_id, stage, duration_ms, **extra):
+    extra_str = " ".join(f"{k}={v}" for k, v in extra.items())
+    rid = request_id or "-"
+    print(f"[TIMING] request_id={rid} stage={stage} duration_ms={duration_ms:.1f} {extra_str}")
+
+
+# ---------------- Incremental sentence-boundary detector ----------------
+# The system prompt asks Groq to put a newline after every complete
+# sentence. A newline is an unambiguous signal the model chose to insert —
+# unlike a period, it never shows up inside "Mr." or "3.14" by accident.
+# Primary split: on newline. Fallback: if the model doesn't comply (no
+# newline yet) and the buffer grows past FALLBACK_CHAR_LIMIT, fall back to
+# the old punctuation regex so a non-compliant reply still streams
+# progressively instead of blocking until the whole thing is done.
+AGENT_SYSTEM_PROMPT = (
+    "You are ZimTour, a professional Zimbabwean shona native voice assistant specializing in zim tourism. Write your reply as natural, "
+    "conversational speech. Every sentence should have more than 4 words. After every complete sentence, insert a "
+    "newline character — one sentence per line. Do not use any other "
+    "special formatting, markdown, or bullet points. Range mostly at 10 words/sentence."
+)
+
+FALLBACK_CHAR_LIMIT = 200
+_SENTENCE_END_RE = re.compile(r"(?<=[.!?])\s+")
+
+def extract_ready_sentences(buffer: str):
+    """Given a growing text buffer from a token stream, return
+    (list_of_complete_sentences, remaining_incomplete_buffer).
+
+    Primary signal: newline (trustworthy, model-inserted on purpose).
+    Fallback: punctuation regex, only once the buffer has grown past
+    FALLBACK_CHAR_LIMIT without a newline — covers the case where the
+    model ignores the formatting instruction on a given reply."""
+    if "\n" in buffer:
+        parts = buffer.split("\n")
+        return [p for p in parts[:-1] if p.strip()], parts[-1]
+
+    if len(buffer) > FALLBACK_CHAR_LIMIT:
+        parts = _SENTENCE_END_RE.split(buffer)
+        if len(parts) > 1:
+            return parts[:-1], parts[-1]
+
+    return [], buffer
+
+
+_groq_client = None
+
+def get_groq_client():
+    """Groq client lives in the FastAPI (CPU) layer, not the GPU pipeline
+    class — it's a plain HTTP call and doesn't need a GPU container."""
+    global _groq_client
+    if _groq_client is None:
+        from groq import AsyncGroq
+        _groq_client = AsyncGroq(api_key=os.environ["GROQ"])
+    return _groq_client
+
+
+@app.cls(
+    image=image,
+    gpu="L4",
+    timeout=600,
+    min_containers=0,
+    secrets=[modal.Secret.from_name("custom-secret")],
+)
+class UnifiedVoicePipeline:
+
+    @modal.enter()
+    def load_all_models(self):
+        import torch
+        import torchaudio
+        import requests
+        import fasttext
+        import ctranslate2
+        import transformers
+        from huggingface_hub import hf_hub_download
+        from hydra.utils import get_class
+        from omegaconf import OmegaConf
+        from transformers import WhisperForConditionalGeneration, WhisperProcessor
+        from f5_tts.infer.utils_infer import load_model, load_vocoder, preprocess_ref_audio_text
+
+        container_start = time.perf_counter()
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        hf_token = os.environ.get("HF_TOKEN")
+        self.container_id = str(uuid.uuid4())[:8]
+        self.is_first_call = True
+
+        # nfe_step is tunable via env var, not hardcoded — default 16 based on
+        # blind A/B testing (13/28 correct, ~chance level, see test notes) plus
+        # a targeted long-sentence check (10-11s clips, no rushed/compressed
+        # speech). 32 remains available as a fallback if you ever need it for
+        # a case this testing didn't cover.
+        self.nfe_steps = int(os.environ.get("TTS_NFE_STEPS", "16"))
+        print(f"[CONFIG] nfe_steps={self.nfe_steps}")
+
+        if not hasattr(np, "_patched_for_fasttext"):
+            original_array = np.array
+            def patched_array(obj, *args, **kwargs):
+                if kwargs.get("copy") == False:
+                    kwargs.pop("copy")
+                    return np.asarray(obj, **kwargs)
+                return original_array(obj, *args, **kwargs)
+            np.array = patched_array
+            np._patched_for_fasttext = True
+
+        # ================= STT: Whisper =================
+        t0 = time.perf_counter()
+        print("[LOAD] Whisper STT...")
+        stt_model_id = "Code-Dev/whisper-small-shona-v3-a"
+        self.stt_processor = WhisperProcessor.from_pretrained(stt_model_id, token=hf_token)
+        self.stt_model = WhisperForConditionalGeneration.from_pretrained(stt_model_id, token=hf_token)
+        if self.device == "cuda":
+            self.stt_model = self.stt_model.to(dtype=torch.float16)
+        self.stt_model.to(self.device)
+        self.stt_model.eval()
+        log_timing(None, "container_load_stt", (time.perf_counter() - t0) * 1000, container_id=self.container_id)
+
+        # ================= TTS: F5-TTS (LoRA merged) =================
+        t0 = time.perf_counter()
+        print("[LOAD] F5-TTS...")
+        tts_repo_id = "Code-Dev/F5TTS-Shona-Base"
+        ckpt = hf_hub_download(tts_repo_id, "model.pt", token=hf_token)
+        self.tts_vocab = hf_hub_download(tts_repo_id, "vocab.txt", token=hf_token)
+
+        config_url = (
+            "https://huggingface.co/multilingual-tts/F5-TTS-OpenBible-Chichewa/"
+            "resolve/main/F5TTS_v1_Base_Open_Bible_Chichewa.yaml"
+        )
+        config_path = "/tmp/F5TTS_v1_Base.yaml"
+        resp = requests.get(config_url)
+        resp.raise_for_status()
+        with open(config_path, "wb") as f:
+            f.write(resp.content)
+
+        model_cfg = OmegaConf.load(config_path)
+        model_cls = get_class(f"f5_tts.model.{model_cfg.model.backbone}")
+
+        checkpoint = torch.load(ckpt, map_location="cpu")
+        raw_state_dict = checkpoint.get("model_state_dict", checkpoint)
+        clean_state_dict = {k.replace("base_model.model.", ""): v for k, v in raw_state_dict.items()}
+
+        base_layers = set()
+        for key in clean_state_dict.keys():
+            if ".lora_A." in key:
+                base_layers.add(key.split(".lora_A.")[0])
+
+        final_state_dict = clean_state_dict.copy()
+        scale = 32 / 16
+
+        for base in base_layers:
+            base_weight_key = f"{base}.base_layer.weight"
+            base_bias_key = f"{base}.base_layer.bias"
+            lora_a_key = f"{base}.lora_A.default.weight"
+            lora_b_key = f"{base}.lora_B.default.weight"
+
+            W_base = clean_state_dict[base_weight_key]
+            A = clean_state_dict[lora_a_key]
+            B = clean_state_dict[lora_b_key]
+            W_merged = W_base + torch.matmul(B, A) * scale
+
+            final_state_dict[f"{base}.weight"] = W_merged
+            if base_bias_key in clean_state_dict:
+                final_state_dict[f"{base}.bias"] = clean_state_dict[base_bias_key]
+                del final_state_dict[base_bias_key]
+
+            del final_state_dict[base_weight_key]
+            del final_state_dict[lora_a_key]
+            del final_state_dict[lora_b_key]
+
+        patched_ckpt_path = "/tmp/patched_model.pt"
+        torch.save({"model_state_dict": final_state_dict}, patched_ckpt_path)
+
+        self.tts_vocoder = load_vocoder(vocoder_name="vocos", is_local=False, device=self.device)
+        self.tts_model = load_model(
+            model_cls,
+            model_cfg.model.arch,
+            patched_ckpt_path,
+            mel_spec_type="vocos",
+            vocab_file=self.tts_vocab,
+            use_ema=False,
+            device=self.device,
+        )
+
+        # ================= Multi-voice reference audio =================
+        # All 7 speakers recorded the SAME reference script, so one shared
+        # ref_text is correct here — it genuinely matches what's spoken in
+        # every clip, not a shortcut. Preprocess all of them once now, at
+        # container start, so no request ever pays this cost — same
+        # "keep the reference embedding warm" principle as the original
+        # single-voice setup, just extended to N voices.
+        VOICE_FILES = {
+            "visionary": "Visionary_Voice.wav",  # default — was my_ref.wav
+            "bella": "Bella_Voice.wav",
+            "ivvan": "Ivvan_Voice.wav",
+            "jessica": "Jessica_Voice.wav",
+            "laura": "Laura_Voice.wav",
+            "sarah": "Sarah_Voice.wav",
+            "tatenda": "Tatenda_Voice.wav",
+        }
+        self.default_voice = "visionary"
+        shared_ref_text = "Tatanga tataura nyaya yakakosha, nekuti ndiyo yakakosha."
+        self.voices = {}
+        for voice_name, filename in VOICE_FILES.items():
+            t_voice = time.perf_counter()
+            voice_audio_path = hf_hub_download(
+                repo_id="Code-Dev/Shona-TTS",
+                filename=filename,
+                repo_type="dataset",
+                token=hf_token,
+            )
+            processed_path, ref_text_proc = preprocess_ref_audio_text(voice_audio_path, shared_ref_text)
+            ref_audio_tensor, ref_audio_sr = torchaudio.load(processed_path)
+            self.voices[voice_name] = {
+                "ref_audio_tensor": ref_audio_tensor,
+                "ref_audio_sr": ref_audio_sr,
+                "ref_text_proc": ref_text_proc,
+            }
+            log_timing(None, "voice_preprocess", (time.perf_counter() - t_voice) * 1000, voice=voice_name)
+        log_timing(None, "container_load_tts", (time.perf_counter() - t0) * 1000, container_id=self.container_id)
+
+        # ================= Translation: NLLB (CTranslate2) + langid =================
+        t0 = time.perf_counter()
+        print("[LOAD] Translation (NLLB + fasttext langid)...")
+        langid_path = hf_hub_download(
+            repo_id="Code-Dev/fasttext-language-identification-ftz",
+            filename="model.ftz",
+        )
+        self.langid_model = fasttext.load_model(langid_path)
+
+        nllb_cache_dir = "./nllb_model"
+        os.makedirs(nllb_cache_dir, exist_ok=True)
+        for f in ["config.json", "model.bin", "shared_vocabulary.json", "tokenizer.json", "tokenizer_config.json"]:
+            hf_hub_download(
+                repo_id="Code-Dev/nllb-200-distilled-1.3b-ct2-int8",
+                filename=f,
+                local_dir=nllb_cache_dir,
+            )
+        self.nllb_translator = ctranslate2.Translator(nllb_cache_dir, device=self.device)
+        self.nllb_tokenizer = transformers.AutoTokenizer.from_pretrained(nllb_cache_dir)
+        log_timing(None, "container_load_translation", (time.perf_counter() - t0) * 1000, container_id=self.container_id)
+
+        log_timing(None, "container_load_total", (time.perf_counter() - container_start) * 1000, container_id=self.container_id)
+        print(f"[LOAD] All models loaded. Container {self.container_id} ready.")
+
+    def _mark_call(self, request_id, stage_name):
+        was_first = self.is_first_call
+        self.is_first_call = False
+        log_timing(request_id, f"{stage_name}_cold_flag", 0.0, is_first_call_on_container=was_first, container_id=self.container_id)
+        return was_first
+
+    def _resolve_voice(self, voice: str, request_id: str = None):
+        """Falls back to the default voice with a log line if an unknown
+        name is requested, instead of raising — a typo in a voice name
+        shouldn't break the whole request."""
+        if voice not in self.voices:
+            log_timing(request_id, "voice_fallback", 0.0, requested=voice, using=self.default_voice)
+            voice = self.default_voice
+        return self.voices[voice]
+
+    @modal.method()
+    def list_voices(self):
+        return sorted(self.voices.keys())
+
+    # ---------------- STT method ----------------
+    @modal.method()
+    def transcribe(self, audio_bytes: bytes, request_id: str = None) -> str:
+        import soundfile as sf
+        import torch
+
+        request_id = request_id or str(uuid.uuid4())[:8]
+        t_total = time.perf_counter()
+        self._mark_call(request_id, "transcribe")
+
+        audio_data, sample_rate = sf.read(io.BytesIO(audio_bytes), dtype="float32")
+        if len(audio_data.shape) > 1:
+            audio_data = audio_data.mean(axis=1)
+        if sample_rate != 16000:
+            num_samples = int(len(audio_data) * 16000 / sample_rate)
+            audio_data = np.interp(
+                np.linspace(0, len(audio_data), num_samples, endpoint=False),
+                np.arange(len(audio_data)),
+                audio_data,
+            ).astype(np.float32)
+
+        inputs = self.stt_processor(audio_data, sampling_rate=16000, return_tensors="pt")
+        input_features = inputs["input_features"].to(self.device)
+        if self.device == "cuda":
+            input_features = input_features.to(dtype=torch.float16)
+
+        with torch.no_grad():
+            forced_decoder_ids = self.stt_processor.get_decoder_prompt_ids(language="sn", task="transcribe")
+            generated_ids = self.stt_model.generate(
+                input_features,
+                forced_decoder_ids=forced_decoder_ids,
+                max_new_tokens=64,
+                use_cache=True,
+                num_beams=1,
+                do_sample=False,
+                no_repeat_ngram_size=3,
+                repetition_penalty=1.3,
+            )
+
+        text = self.stt_processor.batch_decode(generated_ids, skip_special_tokens=True)[0].strip()
+        log_timing(request_id, "stt_total", (time.perf_counter() - t_total) * 1000)
+        return text
+
+    # ---------------- TTS: single-call streaming (used by /v1/audio/speech) ----------------
+    @modal.method(is_generator=True)
+    def synthesize_stream(self, text: str, voice: str = None, request_id: str = None):
+        from f5_tts.infer.utils_infer import infer_batch_process
+
+        request_id = request_id or str(uuid.uuid4())[:8]
+        self._mark_call(request_id, "synthesize_stream")
+        v = self._resolve_voice(voice or self.default_voice, request_id)
+
+        stream_gen = infer_batch_process(
+            (v["ref_audio_tensor"], v["ref_audio_sr"]),
+            v["ref_text_proc"],
+            [text],
+            self.tts_model,
+            self.tts_vocoder,
+            mel_spec_type="vocos",
+            device=self.device,
+            streaming=True,
+            nfe_step=self.nfe_steps,
+        )
+        for wav_chunk, sr in stream_gen:
+            pcm16 = (np.clip(wav_chunk, -1.0, 1.0) * 32767.0).astype(np.int16)
+            yield pcm16.tobytes(), sr
+
+    # ---------------- TTS: sentence-safe, splits text itself (used by translate flow) ----------------
+    @modal.method(is_generator=True)
+    def synthesize_sentences_stream(self, text: str, voice: str = None, request_id: str = None):
+        import syntok.segmenter as segmenter
+        from f5_tts.infer.utils_infer import infer_batch_process
+
+        request_id = request_id or str(uuid.uuid4())[:8]
+        t_total = time.perf_counter()
+        self._mark_call(request_id, "synthesize_sentences_stream")
+        v = self._resolve_voice(voice or self.default_voice, request_id)
+
+        sentences = []
+        for paragraph in segmenter.analyze(text):
+            for sentence in paragraph:
+                s = "".join(tok.spacing + tok.value for tok in sentence).strip()
+                if s:
+                    sentences.append(s)
+        if not sentences:
+            sentences = [text]
+
+        for idx, sentence in enumerate(sentences):
+            t_sent = time.perf_counter()
+            stream_gen = infer_batch_process(
+                (v["ref_audio_tensor"], v["ref_audio_sr"]),
+                v["ref_text_proc"],
+                [sentence],
+                self.tts_model,
+                self.tts_vocoder,
+                mel_spec_type="vocos",
+                device=self.device,
+                streaming=True,
+                nfe_step=self.nfe_steps,
+            )
+            sub_chunks = []
+            sr = None
+            for wav_chunk, chunk_sr in stream_gen:
+                pcm16 = (np.clip(wav_chunk, -1.0, 1.0) * 32767.0).astype(np.int16)
+                sub_chunks.append(pcm16.tobytes())
+                sr = chunk_sr
+            log_timing(request_id, "tts_sentence_infer", (time.perf_counter() - t_sent) * 1000, sentence_idx=idx)
+            if sub_chunks:
+                yield b"".join(sub_chunks), sr
+
+        log_timing(request_id, "tts_sentences_total", (time.perf_counter() - t_total) * 1000, sentence_count=len(sentences))
+
+    # ---------------- TTS: ONE already-isolated sentence in, RAW SUB-CHUNKS out ----------------
+    # Used by the voice agent, where sentence boundaries are already detected
+    # from the Groq token stream. This is now a true generator: it yields
+    # each raw PCM sub-chunk the moment infer_batch_process produces it,
+    # instead of collecting the whole sentence into one blob first. A
+    # sub-chunk alone may not be intelligible speech on its own — that's
+    # expected, the same way a single video frame isn't the whole clip.
+    @modal.method(is_generator=True)
+    def synthesize_one_sentence(self, sentence: str, sentence_idx: int = 0, voice: str = None, request_id: str = None):
+        from f5_tts.infer.utils_infer import infer_batch_process
+
+        request_id = request_id or str(uuid.uuid4())[:8]
+        t_sentence_start = time.perf_counter()
+        v = self._resolve_voice(voice or self.default_voice, request_id)
+        stream_gen = infer_batch_process(
+            (v["ref_audio_tensor"], v["ref_audio_sr"]),
+            v["ref_text_proc"],
+            [sentence],
+            self.tts_model,
+            self.tts_vocoder,
+            mel_spec_type="vocos",
+            device=self.device,
+            streaming=True,
+            nfe_step=self.nfe_steps,
+        )
+        chunk_idx = 0
+        first_chunk_logged = False
+        for wav_chunk, chunk_sr in stream_gen:
+            pcm16 = (np.clip(wav_chunk, -1.0, 1.0) * 32767.0).astype(np.int16)
+            if not first_chunk_logged:
+                log_timing(request_id, "agent_tts_first_subchunk", (time.perf_counter() - t_sentence_start) * 1000,
+                           sentence_idx=sentence_idx, sentence_len=len(sentence))
+                first_chunk_logged = True
+            yield pcm16.tobytes(), chunk_sr, chunk_idx
+            chunk_idx += 1
+
+        log_timing(request_id, "agent_tts_sentence_total", (time.perf_counter() - t_sentence_start) * 1000,
+                   sentence_idx=sentence_idx, sub_chunk_count=chunk_idx)
+
+    # ---------------- Translation method ----------------
+    @modal.method()
+    def translate(self, text: str, source_lang: str = None, target_lang: str = "sna_Latn", request_id: str = None) -> dict:
+        request_id = request_id or str(uuid.uuid4())[:8]
+        t_total = time.perf_counter()
+        self._mark_call(request_id, "translate")
+
+        confidence = None
+        if source_lang is None:
+            clean_text = text.replace("\n", " ")
+            labels, scores = self.langid_model.predict(clean_text, k=1)
+            source_lang = labels[0].replace("__label__", "")
+            confidence = float(scores[0])
+
+        if source_lang == target_lang:
+            log_timing(request_id, "translate_total", (time.perf_counter() - t_total) * 1000, skipped=True)
+            return {"text": text, "source_lang": source_lang, "target_lang": target_lang,
+                    "confidence": confidence, "translated": False}
+
+        source = self.nllb_tokenizer.convert_ids_to_tokens(self.nllb_tokenizer.encode(text))
+        results = self.nllb_translator.translate_batch([source], target_prefix=[[target_lang]])
+        output_tokens = results[0].hypotheses[0]
+        if output_tokens[0] == target_lang:
+            output_tokens = output_tokens[1:]
+        translated = self.nllb_tokenizer.decode(self.nllb_tokenizer.convert_tokens_to_ids(output_tokens))
+
+        log_timing(request_id, "translate_total", (time.perf_counter() - t_total) * 1000,
+                   source_lang=source_lang, target_lang=target_lang)
+        return {"text": translated, "source_lang": source_lang, "target_lang": target_lang,
+                "confidence": confidence, "translated": True}
+
+
+# ================= Endpoints =================
+
+@web_app.post("/v1/audio/transcriptions")
+async def transcribe_endpoint(
+    file: UploadFile = File(...),
+    model: str = Form(default="whisper-small-shona"),
+    language: str = Form(default="sn"),
+):
+    request_id = str(uuid.uuid4())[:8]
+    audio_bytes = await file.read()
+    pipeline = UnifiedVoicePipeline()
+    text = await pipeline.transcribe.remote.aio(audio_bytes, request_id=request_id)
+    return JSONResponse(content={"text": text})
+
+
+@web_app.post("/v1/audio/speech")
+async def speech_endpoint(request: Request):
+    request_id = str(uuid.uuid4())[:8]
+    body = await request.json()
+    text = body.get("input", "")
+    requested_format = (body.get("response_format") or "").lower()
+    voice = body.get("voice")
+
+    if not text:
+        return JSONResponse(status_code=422, content={"error": {"message": "Missing 'input' field"}})
+
+    pipeline = UnifiedVoicePipeline()
+    pcm_chunks = []
+    sample_rate = None
+    async for chunk, sr in pipeline.synthesize_stream.remote_gen.aio(text, voice=voice, request_id=request_id):
+        pcm_chunks.append(chunk)
+        sample_rate = sr
+
+    if not pcm_chunks:
+        return JSONResponse(status_code=500, content={"error": {"message": "No audio generated"}})
+
+    pcm_data = b"".join(pcm_chunks)
+    num_channels, bits_per_sample = 1, 16
+    byte_rate = sample_rate * num_channels * bits_per_sample // 8
+    block_align = num_channels * bits_per_sample // 8
+    data_size = len(pcm_data)
+    riff_size = 36 + data_size
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF", riff_size, b"WAVE",
+        b"fmt ", 16, 1, num_channels, sample_rate, byte_rate, block_align, bits_per_sample,
+        b"data", data_size,
+    )
+    wav_bytes = header + pcm_data
+
+    if requested_format == "mp3":
+        from pydub import AudioSegment
+        audio_segment = AudioSegment.from_wav(io.BytesIO(wav_bytes))
+        mp3_buffer = io.BytesIO()
+        audio_segment.export(mp3_buffer, format="mp3", bitrate="64k")
+        return Response(content=mp3_buffer.getvalue(), media_type="audio/mpeg")
+
+    if requested_format in ("pcm", "linear16"):
+        return Response(content=pcm_data, media_type="audio/pcm")
+
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+@web_app.post("/v1/translate")
+async def translate_endpoint(request: Request):
+    request_id = str(uuid.uuid4())[:8]
+    body = await request.json()
+    text = body.get("text", "")
+    source_lang = body.get("source_lang")
+    target_lang = body.get("target_lang", "sna_Latn")
+
+    if not text:
+        return JSONResponse(status_code=422, content={"error": {"message": "Missing 'text' field"}})
+
+    pipeline = UnifiedVoicePipeline()
+    result = await pipeline.translate.remote.aio(text, source_lang=source_lang, target_lang=target_lang, request_id=request_id)
+    return JSONResponse(content=result)
+
+
+# ---------------- translate + speak, streamed sentence-by-sentence over SSE ----------------
+# NOTE: now streams raw PCM instead of MP3 — this drops the ffmpeg subprocess
+# cost measured at 164-580ms/sentence in earlier testing. Client-side: decode
+# with the Web Audio API (see comment below the endpoint).
+@web_app.post("/v1/translate/speak-stream")
+async def translate_speak_stream_endpoint(request: Request):
+    request_id = str(uuid.uuid4())[:8]
+    t_endpoint = time.perf_counter()
+
+    body = await request.json()
+    text = body.get("text", "")
+    source_lang = body.get("source_lang")
+    target_lang = body.get("target_lang", "sna_Latn")
+    voice = body.get("voice")
+
+    if not text:
+        return JSONResponse(status_code=422, content={"error": {"message": "Missing 'text' field"}})
+
+    if target_lang not in ("sna_Latn", "eng_Latn"):
+        return JSONResponse(
+            status_code=422,
+            content={"error": {"message": "speak-stream only supports sna_Latn/eng_Latn targets"}},
+        )
+
+    pipeline = UnifiedVoicePipeline()
+
+    async def event_stream():
+        import json
+
+        result = await pipeline.translate.remote.aio(text, source_lang=source_lang, target_lang=target_lang, request_id=request_id)
+        translated_text = result["text"]
+        yield f"data: {json.dumps({'type': 'translation', 'text': translated_text})}\n\n"
+
+        idx = 0
+        async for pcm_bytes, sr in pipeline.synthesize_sentences_stream.remote_gen.aio(translated_text, voice=voice, request_id=request_id):
+            pcm_b64 = base64.b64encode(pcm_bytes).decode("ascii")
+            event = {"type": "audio_chunk", "index": idx, "mime": "audio/pcm", "sample_rate": sr, "data": pcm_b64}
+            yield f"data: {json.dumps(event)}\n\n"
+            idx += 1
+
+        log_timing(request_id, "speakstream_total", (time.perf_counter() - t_endpoint) * 1000, sentence_count=idx)
+        yield f"data: {json.dumps({'type': 'done', 'count': idx})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+# ---------------- NEW: Groq voice agent — audio OR text in, streamed sentences out ----------------
+# No translation step. Dual-mode:
+#   - multipart/form-data with field "audio" -> transcribed with your Shona STT
+#   - application/json with field "text"     -> used as-is (e.g. client-side speech-to-text)
+# Groq's response is streamed token-by-token, sentence boundaries are detected
+# incrementally, and each completed sentence is sent to TTS immediately while
+# Groq keeps generating the rest — this is what gets you audio before the LLM
+# has finished its full reply.
+@web_app.post("/v1/agent/respond-stream")
+async def agent_respond_stream_endpoint(request: Request):
+    request_id = str(uuid.uuid4())[:8]
+    t_endpoint = time.perf_counter()
+    content_type = request.headers.get("content-type", "")
+
+    pipeline = UnifiedVoicePipeline()
+
+    if content_type.startswith("multipart/form-data"):
+        form = await request.form()
+        audio_file = form.get("audio")
+        if audio_file is None:
+            return JSONResponse(status_code=422, content={"error": {"message": "Missing 'audio' field"}})
+        audio_bytes = await audio_file.read()
+        voice = form.get("voice")
+        t0 = time.perf_counter()
+        user_text = await pipeline.transcribe.remote.aio(audio_bytes, request_id=request_id)
+        log_timing(request_id, "agent_stt", (time.perf_counter() - t0) * 1000, input_bytes=len(audio_bytes))
+    else:
+        body = await request.json()
+        user_text = body.get("text", "")
+        voice = body.get("voice")
+        if not user_text:
+            return JSONResponse(status_code=422, content={"error": {"message": "Missing 'text' field"}})
+
+    async def event_stream():
+        import json
+
+        yield f"data: {json.dumps({'type': 'user_text', 'text': user_text})}\n\n"
+
+        groq_client = get_groq_client()
+        t_groq_call = time.perf_counter()
+        first_token_time = None
+        buffer = ""
+        sentence_idx = 0
+
+        completion = await groq_client.chat.completions.create(
+            model="openai/gpt-oss-120b",
+            messages=[
+                {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_text},
+            ],
+            temperature=1,
+            max_completion_tokens=2048,
+            top_p=1,
+            reasoning_effort="medium",  # tune down to "low" if you need faster replies over deeper ones
+            stream=True,
+            stop=None,
+        )
+
+        async def speak_sentence(sentence: str, idx: int):
+            """Dispatch one sentence to TTS and yield each SSE event as raw
+            sub-chunks arrive — not one blob after the whole sentence finishes."""
+            yield f"data: {json.dumps({'type': 'agent_text', 'index': idx, 'text': sentence})}\n\n"
+            async for pcm_chunk, sr, chunk_idx in pipeline.synthesize_one_sentence.remote_gen.aio(
+                sentence, sentence_idx=idx, voice=voice, request_id=request_id
+            ):
+                pcm_b64 = base64.b64encode(pcm_chunk).decode("ascii")
+                event = {
+                    "type": "audio_chunk",
+                    "sentence_index": idx,
+                    "chunk_index": chunk_idx,
+                    "mime": "audio/pcm",
+                    "sample_rate": sr,
+                    "data": pcm_b64,
+                }
+                yield f"data: {json.dumps(event)}\n\n"
+            yield f"data: {json.dumps({'type': 'sentence_done', 'index': idx})}\n\n"
+
+        async for chunk in completion:
+            delta = chunk.choices[0].delta.content or ""
+            if not delta:
+                continue
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
+                log_timing(request_id, "groq_ttft", (first_token_time - t_groq_call) * 1000)
+
+            buffer += delta
+            ready_sentences, buffer = extract_ready_sentences(buffer)
+
+            for sentence in ready_sentences:
+                sentence = sentence.strip()
+                if not sentence:
+                    continue
+                async for event in speak_sentence(sentence, sentence_idx):
+                    yield event
+                sentence_idx += 1
+
+        # flush whatever's left in the buffer after Groq's stream ends,
+        # even if it never saw trailing punctuation
+        remainder = buffer.strip()
+        if remainder:
+            async for event in speak_sentence(remainder, sentence_idx):
+                yield event
+            sentence_idx += 1
+
+        log_timing(request_id, "agent_respond_total", (time.perf_counter() - t_endpoint) * 1000, sentence_count=sentence_idx)
+        yield f"data: {json.dumps({'type': 'done', 'count': sentence_idx})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+# ---------------- List available voices (for building a frontend picker) ----------------
+@web_app.get("/v1/voices")
+async def voices_endpoint():
+    pipeline = UnifiedVoicePipeline()
+    voice_names = await pipeline.list_voices.remote.aio()
+    return JSONResponse(content={"voices": voice_names, "default": "visionary"})
+
+
+# ---------------- TTS-only sub-chunk streaming: text (already translated) + voice in ----------------
+# No LLM, no STT, no NLLB — just speaks the given text with sub-chunk
+# streaming, same low-latency path as the agent's per-sentence TTS. Used by
+# the live-translation feature: it does its own sentence splitting and
+# translation client-side, then calls this once per sentence for Shona output.
+@web_app.post("/v1/tts/speak-stream")
+async def tts_speak_stream_endpoint(request: Request):
+    request_id = str(uuid.uuid4())[:8]
+    body = await request.json()
+    text = body.get("text", "")
+    voice = body.get("voice")
+
+    if not text:
+        return JSONResponse(status_code=422, content={"error": {"message": "Missing 'text' field"}})
+
+    pipeline = UnifiedVoicePipeline()
+
+    async def event_stream():
+        import json
+        chunk_idx = 0
+        async for pcm_chunk, sr, sub_idx in pipeline.synthesize_one_sentence.remote_gen.aio(
+            text, sentence_idx=0, voice=voice, request_id=request_id
+        ):
+            pcm_b64 = base64.b64encode(pcm_chunk).decode("ascii")
+            event = {"type": "audio_chunk", "chunk_index": sub_idx, "mime": "audio/pcm", "sample_rate": sr, "data": pcm_b64}
+            yield f"data: {json.dumps(event)}\n\n"
+            chunk_idx += 1
+        yield f"data: {json.dumps({'type': 'done', 'count': chunk_idx})}\n\n"
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+# fastapi_app needs the secret too now, since get_groq_client() reads
+# os.environ["GROQ"] from this (CPU-only) process, not the GPU class.
+@app.function(image=image, min_containers=1, secrets=[modal.Secret.from_name("custom-secret")])
+@modal.asgi_app()
+def fastapi_app():
+    return web_app

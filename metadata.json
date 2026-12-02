@@ -1,0 +1,6 @@
+{
+  "name": "Verdi Voice Agent",
+  "description": "Sleek agricultural Shona voice intelligence and translation studio powered by Dhuku unified voice pipeline.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
